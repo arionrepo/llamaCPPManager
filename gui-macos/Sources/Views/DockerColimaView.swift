@@ -51,14 +51,15 @@ class DockerColimaViewModel: ObservableObject {
         for profile in profiles where profile.isRunning {
             if let usage = await dockerService.getProfileDiskUsage(profile.name) {
                 newDiskUsage[profile.name] = usage
-                if usage >= 90.0 && !notifiedProfiles.contains(profile.name) {
+                let threshold = PreferencesManager.shared.colimaDiskWarningThreshold
+                if usage >= threshold && !notifiedProfiles.contains(profile.name) {
                     notifiedProfiles.insert(profile.name)
                     let content = UNMutableNotificationContent()
                     content.title = "Colima Storage Alert"
                     content.body = "The profile '\(profile.name)' disk is \(Int(usage))% full."
                     let request = UNNotificationRequest(identifier: "colima_disk_\(profile.name)", content: content, trigger: nil)
                     try? await UNUserNotificationCenter.current().add(request)
-                } else if usage < 85.0 {
+                } else if usage < threshold - 5.0 {
                     notifiedProfiles.remove(profile.name)
                 }
             }
@@ -235,6 +236,11 @@ struct DockerColimaView: View {
                         .padding(.leading, 8)
                 } else {
                     ForEach(viewModel.colimaProfiles) { profile in
+                        let usage = viewModel.profileDiskUsage[profile.name] ?? 0.0
+                        let threshold = PreferencesManager.shared.colimaDiskWarningThreshold
+                        let isWarning = usage >= threshold - 10.0
+                        let isCritical = usage >= threshold
+
                         HStack(spacing: 8) {
                             Circle()
                                 .fill(profile.isRunning ? Color.blue : Color.gray)
@@ -246,9 +252,10 @@ struct DockerColimaView: View {
                                     .fontWeight(.medium)
 
                                 if let usage = viewModel.profileDiskUsage[profile.name] {
+                                    let threshold = PreferencesManager.shared.colimaDiskWarningThreshold
                                     Text("\(profile.cpus) CPU, \(profile.memory) • Disk: \(Int(usage))% full (\(profile.disk))")
                                         .font(.caption)
-                                        .foregroundColor(usage >= 90 ? .red : (usage >= 80 ? .orange : .secondary))
+                                        .foregroundColor(usage >= threshold ? .red : (usage >= threshold - 10.0 ? .orange : .secondary))
                                 } else {
                                     Text("\(profile.cpus) CPU, \(profile.memory) • Disk: \(profile.disk)")
                                         .font(.caption)
@@ -308,6 +315,13 @@ struct DockerColimaView: View {
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
+                        .background(isCritical ? Color.red.opacity(0.15) : (isWarning ? Color.orange.opacity(0.15) : Color.clear))
+                        .cornerRadius(6)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(isCritical ? Color.red.opacity(0.6) : (isWarning ? Color.orange.opacity(0.6) : Color.clear), lineWidth: 1)
+                        )
+                        .padding(.horizontal, 4) // Add outer padding so border doesn't touch edges
                     }
                 }
 
@@ -723,6 +737,12 @@ struct ProfileForm: View {
                 }
                 .buttonStyle(.bordered)
 
+                if isEditing, let oldDiskStr = profileToEdit?.disk, let oldDisk = Int(Self.normalizeGiB(oldDiskStr)), let newDiskInt = Int(Self.normalizeGiB(disk)), newDiskInt > 0, newDiskInt < oldDisk {
+                    Text("⚠️ Cannot shrink disk below \(oldDisk) GB")
+                        .font(.caption)
+                        .foregroundColor(.red)
+                }
+
                 Button(isSubmitting ? (isEditing ? "Updating…" : "Creating…") : (isEditing ? "Update VM" : "Create")) {
                     let cpusInt = Int(cpus.trimmingCharacters(in: .whitespacesAndNewlines))
                     let memoryArg = Self.normalizeGiB(memory)
@@ -771,7 +791,7 @@ struct ProfileForm: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(profileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSubmitting)
+                .disabled(profileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSubmitting || (isEditing && (Int(Self.normalizeGiB(disk)) ?? 0) > 0 && (Int(Self.normalizeGiB(disk)) ?? 0) < (Int(Self.normalizeGiB(profileToEdit?.disk ?? "")) ?? 0)))
                 .keyboardShortcut(.defaultAction)
             }
             .padding(.top, 8)
