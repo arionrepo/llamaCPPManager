@@ -288,6 +288,12 @@ struct DockerColimaView: View {
                                     }
                                     .buttonStyle(.borderless)
                                     .font(.caption)
+                                    
+                                    Button("Edit") {
+                                        showUpdateProfileWindow(for: profile)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .font(.caption)
                                 }
 
                                 Button("Delete") {
