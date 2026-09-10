@@ -4,10 +4,12 @@
 // Created: 2026-03-25
 
 import SwiftUI
+import UserNotifications
 
 @MainActor
 class DockerColimaViewModel: ObservableObject {
     @Published var colimaProfiles: [ColimaProfile] = []
+    @Published var profileDiskUsage: [String: Double] = [:]
     @Published var dockerContainers: [DockerContainer] = []
     @Published var containerStats: [String: (cpu: Double, memory: String)] = [:]
     @Published var isLoading = false
@@ -17,7 +19,10 @@ class DockerColimaViewModel: ObservableObject {
     @Published var colimaError: String?
 
     private let dockerService = DockerService()
+    private var notifiedProfiles: Set<String> = []
     private var refreshTask: Task<Void, Never>?
+
+
 
     func startPolling() {
         refreshTask?.cancel()
@@ -39,8 +44,30 @@ class DockerColimaViewModel: ObservableObject {
         async let containers = dockerService.getDockerContainers()
         async let stats = dockerService.getContainerStats()
 
+        
         let (profiles, error) = await profilesResult
+        
+        var newDiskUsage: [String: Double] = [:]
+        for profile in profiles where profile.isRunning {
+            if let usage = await dockerService.getProfileDiskUsage(profile.name) {
+                newDiskUsage[profile.name] = usage
+                let threshold = PreferencesManager.shared.colimaDiskWarningThreshold
+                if usage >= threshold && !notifiedProfiles.contains(profile.name) {
+                    notifiedProfiles.insert(profile.name)
+                    let content = UNMutableNotificationContent()
+                    content.title = "Colima Storage Alert"
+                    content.body = "The profile '\(profile.name)' disk is \(Int(usage))% full."
+                    let request = UNNotificationRequest(identifier: "colima_disk_\(profile.name)", content: content, trigger: nil)
+                    try? await UNUserNotificationCenter.current().add(request)
+                } else if usage < threshold - 5.0 {
+                    notifiedProfiles.remove(profile.name)
+                }
+            }
+        }
+        profileDiskUsage = newDiskUsage
+        
         colimaProfiles = profiles
+
         colimaError = error
         dockerContainers = await containers
         containerStats = await stats
@@ -116,6 +143,29 @@ class DockerColimaViewModel: ObservableObject {
         return err
     }
 
+    
+    func updateProfile(
+        name: String,
+        cpus: Int? = nil,
+        memory: String? = nil,
+        disk: String? = nil,
+        runtime: String? = nil,
+        arch: String? = nil,
+        onLine: ((String) -> Void)? = nil
+    ) async -> String? {
+        let err = await dockerService.updateColimaProfile(
+            name: name,
+            cpus: cpus,
+            memory: memory,
+            disk: disk,
+            runtime: runtime,
+            arch: arch,
+            onLine: onLine
+        )
+        await refresh()
+        return err
+    }
+
     func deleteProfile(name: String) async {
         _ = await dockerService.deleteColimaProfile(name)
         await refresh()
@@ -129,7 +179,7 @@ struct DockerColimaView: View {
     // cleanly steal focus from the menu's transient host window. Both the
     // create-profile flow and delete-profile flow are presented via native
     // AppKit primitives instead:
-    //   - Create:  NSWindow + NSHostingController (see CreateProfileWindowController)
+    //   - Create:  NSWindow + NSHostingController (see ProfileWindowController)
     //   - Delete:  NSAlert.runModal() (see confirmAndDeleteProfile)
     // Previously this struct held @State for showCreateSheet, showDeleteConfirm,
     // profileToDelete, newProfileName/Cpus/Memory/Disk — all removed.
@@ -186,6 +236,11 @@ struct DockerColimaView: View {
                         .padding(.leading, 8)
                 } else {
                     ForEach(viewModel.colimaProfiles) { profile in
+                        let usage = viewModel.profileDiskUsage[profile.name] ?? 0.0
+                        let threshold = PreferencesManager.shared.colimaDiskWarningThreshold
+                        let isWarning = usage >= threshold - 10.0
+                        let isCritical = usage >= threshold
+
                         HStack(spacing: 8) {
                             Circle()
                                 .fill(profile.isRunning ? Color.blue : Color.gray)
@@ -196,9 +251,16 @@ struct DockerColimaView: View {
                                     .font(.system(.body, design: .monospaced))
                                     .fontWeight(.medium)
 
-                                Text("\(profile.cpus) CPU, \(profile.memory)")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+                                if let usage = viewModel.profileDiskUsage[profile.name] {
+                                    let threshold = PreferencesManager.shared.colimaDiskWarningThreshold
+                                    Text("\(profile.cpus) CPU, \(profile.memory) • Disk: \(Int(usage))% full (\(profile.disk))")
+                                        .font(.caption)
+                                        .foregroundColor(usage >= threshold ? .red : (usage >= threshold - 10.0 ? .orange : .secondary))
+                                } else {
+                                    Text("\(profile.cpus) CPU, \(profile.memory) • Disk: \(profile.disk)")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
                             }
 
                             Spacer()
@@ -221,9 +283,21 @@ struct DockerColimaView: View {
                                     }
                                     .buttonStyle(.borderless)
                                     .font(.caption)
+                                    
+                                    Button("Edit") {
+                                        showUpdateProfileWindow(for: profile)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .font(.caption)
                                 } else {
                                     Button("Start") {
                                         Task { await viewModel.startColima(profile: profile.name) }
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .font(.caption)
+                                    
+                                    Button("Edit") {
+                                        showUpdateProfileWindow(for: profile)
                                     }
                                     .buttonStyle(.borderless)
                                     .font(.caption)
@@ -241,6 +315,13 @@ struct DockerColimaView: View {
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
+                        .background(isCritical ? Color.red.opacity(0.15) : (isWarning ? Color.orange.opacity(0.15) : Color.clear))
+                        .cornerRadius(6)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(isCritical ? Color.red.opacity(0.6) : (isWarning ? Color.orange.opacity(0.6) : Color.clear), lineWidth: 1)
+                        )
+                        .padding(.horizontal, 4) // Add outer padding so border doesn't touch edges
                     }
                 }
 
@@ -414,7 +495,7 @@ struct DockerColimaView: View {
             viewModel.stopPolling()
         }
         // No SwiftUI .sheet — the create form is presented in a real NSWindow
-        // (see showCreateProfileWindow / CreateProfileForm below).
+        // (see showCreateProfileWindow / ProfileForm below).
     }
 
     // MARK: - Create Profile Window (NSWindow-hosted to avoid MenuBarExtra .sheet freeze)
@@ -441,26 +522,38 @@ struct DockerColimaView: View {
         }
     }
 
-    private func showCreateProfileWindow() {
-        // Reuse window if it's already open
-        if let win = CreateProfileWindowController.shared.window {
+    private func showUpdateProfileWindow(for profile: ColimaProfile) {
+        if let win = ProfileWindowController.shared.window {
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        CreateProfileWindowController.shared.show(viewModel: viewModel)
+        ProfileWindowController.shared.show(viewModel: viewModel, profileToEdit: profile)
+    }
+
+    private func showCreateProfileWindow() {
+        // Reuse window if it's already open
+        if let win = ProfileWindowController.shared.window {
+            win.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        ProfileWindowController.shared.show(viewModel: viewModel)
     }
 }
 
-// MARK: - CreateProfileForm + window controller
+// MARK: - ProfileForm + window controller
 
 // Marked `internal` (default access) instead of `private` so that
 // `normalizeGiB` is testable from the test target via @testable import.
-// CreateProfileForm is still only constructed within this file by
-// CreateProfileWindowController, so the effective encapsulation is unchanged.
-struct CreateProfileForm: View {
+// ProfileForm is still only constructed within this file by
+// ProfileWindowController, so the effective encapsulation is unchanged.
+struct ProfileForm: View {
     @ObservedObject var viewModel: DockerColimaViewModel
     var onClose: () -> Void
+    var profileToEdit: ColimaProfile?
+
+    private var isEditing: Bool { profileToEdit != nil }
 
     private static let sourceDefault = "— Colima defaults —"
     private static let runtimeOptions = ["docker", "containerd"]
@@ -477,6 +570,25 @@ struct CreateProfileForm: View {
     @State private var errorMessage: String?
     @State private var progressLines: [String] = []
     @State private var submitTask: Task<Void, Never>?
+
+    init(viewModel: DockerColimaViewModel, profileToEdit: ColimaProfile? = nil, onClose: @escaping () -> Void) {
+        self.viewModel = viewModel
+        self.profileToEdit = profileToEdit
+        self.onClose = onClose
+        
+        _profileName = State(initialValue: profileToEdit?.name ?? "")
+        _cpus = State(initialValue: (profileToEdit?.cpus ?? 0) > 0 ? String(profileToEdit!.cpus) : "")
+        _memory = State(initialValue: profileToEdit != nil ? Self.normalizeGiB(profileToEdit!.memory) : "")
+        _disk = State(initialValue: profileToEdit != nil ? Self.normalizeGiB(profileToEdit!.disk) : "")
+        _runtime = State(initialValue: profileToEdit?.runtime.isEmpty == false ? profileToEdit!.runtime : "docker")
+        _arch = State(initialValue: profileToEdit?.arch.isEmpty == false ? profileToEdit!.arch : "aarch64")
+        
+        _sourceProfile = State(initialValue: "— Colima defaults —")
+        _isSubmitting = State(initialValue: false)
+        _errorMessage = State(initialValue: nil)
+        _progressLines = State(initialValue: [])
+        _submitTask = State(initialValue: nil)
+    }
 
     // Colima accepts memory as float GiB and disk as int GiB. Accept lenient
     // user input like "4G" / "4GiB" / "4 GB" and normalize to the bare number
@@ -509,14 +621,15 @@ struct CreateProfileForm: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Create Colima Profile")
+
+            Text(isEditing ? "Edit Colima Profile" : "Create Colima Profile")
                 .font(.headline)
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("Profile Name").font(.caption).fontWeight(.semibold)
                 TextField("e.g., my-profile", text: $profileName)
                     .textFieldStyle(.roundedBorder)
-                    .disabled(isSubmitting)
+                    .disabled(isSubmitting || isEditing)
 
                 Text("Copy spec from (optional)").font(.caption).fontWeight(.semibold)
                 Picker("", selection: $sourceProfile) {
@@ -624,7 +737,13 @@ struct CreateProfileForm: View {
                 }
                 .buttonStyle(.bordered)
 
-                Button(isSubmitting ? "Creating…" : "Create") {
+                if isEditing, let oldDiskStr = profileToEdit?.disk, let oldDisk = Int(Self.normalizeGiB(oldDiskStr)), let newDiskInt = Int(Self.normalizeGiB(disk)), newDiskInt > 0, newDiskInt < oldDisk {
+                    Text("⚠️ Cannot shrink disk below \(oldDisk) GB")
+                        .font(.caption)
+                        .foregroundColor(.red)
+                }
+
+                Button(isSubmitting ? (isEditing ? "Updating…" : "Creating…") : (isEditing ? "Update VM" : "Create")) {
                     let cpusInt = Int(cpus.trimmingCharacters(in: .whitespacesAndNewlines))
                     let memoryArg = Self.normalizeGiB(memory)
                     let diskArg = Self.normalizeGiB(disk)
@@ -632,17 +751,32 @@ struct CreateProfileForm: View {
                     errorMessage = nil
                     progressLines = []
                     submitTask = Task {
-                        let err = await viewModel.createProfile(
-                            name: profileName.trimmingCharacters(in: .whitespacesAndNewlines),
-                            cpus: cpusInt,
-                            memory: memoryArg.isEmpty ? nil : memoryArg,
-                            disk: diskArg.isEmpty ? nil : diskArg,
-                            runtime: runtime,
-                            arch: arch,
-                            onLine: { line in
-                                progressLines.append(line)
-                            }
-                        )
+                        let err: String?
+                        if isEditing {
+                            err = await viewModel.updateProfile(
+                                name: profileName.trimmingCharacters(in: .whitespacesAndNewlines),
+                                cpus: cpusInt,
+                                memory: memoryArg.isEmpty ? nil : memoryArg,
+                                disk: diskArg.isEmpty ? nil : diskArg,
+                                runtime: runtime,
+                                arch: arch,
+                                onLine: { line in
+                                    progressLines.append(line)
+                                }
+                            )
+                        } else {
+                            err = await viewModel.createProfile(
+                                name: profileName.trimmingCharacters(in: .whitespacesAndNewlines),
+                                cpus: cpusInt,
+                                memory: memoryArg.isEmpty ? nil : memoryArg,
+                                disk: diskArg.isEmpty ? nil : diskArg,
+                                runtime: runtime,
+                                arch: arch,
+                                onLine: { line in
+                                    progressLines.append(line)
+                                }
+                            )
+                        }
                         // If the user clicked Cancel, the form is closing — skip
                         // the UI state update (it would target a dismissed view).
                         if Task.isCancelled { return }
@@ -657,7 +791,7 @@ struct CreateProfileForm: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(profileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSubmitting)
+                .disabled(profileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSubmitting || (isEditing && (Int(Self.normalizeGiB(disk)) ?? 0) > 0 && (Int(Self.normalizeGiB(disk)) ?? 0) < (Int(Self.normalizeGiB(profileToEdit?.disk ?? "")) ?? 0)))
                 .keyboardShortcut(.defaultAction)
             }
             .padding(.top, 8)
@@ -669,12 +803,12 @@ struct CreateProfileForm: View {
     }
 }
 
-private final class CreateProfileWindowController: NSObject, NSWindowDelegate {
-    static let shared = CreateProfileWindowController()
+private final class ProfileWindowController: NSObject, NSWindowDelegate {
+    static let shared = ProfileWindowController()
     var window: NSWindow?
 
-    func show(viewModel: DockerColimaViewModel) {
-        let form = CreateProfileForm(viewModel: viewModel) { [weak self] in
+    func show(viewModel: DockerColimaViewModel, profileToEdit: ColimaProfile? = nil) {
+        let form = ProfileForm(viewModel: viewModel, profileToEdit: profileToEdit) { [weak self] in
             self?.close()
         }
         let hostingController = NSHostingController(rootView: form)
@@ -684,7 +818,7 @@ private final class CreateProfileWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "New Colima Profile"
+        win.title = profileToEdit != nil ? "Edit Colima Profile" : "New Colima Profile"
         win.contentViewController = hostingController
         win.center()
         win.delegate = self
@@ -707,10 +841,10 @@ private final class CreateProfileWindowController: NSObject, NSWindowDelegate {
 // MARK: - Previews
 //
 // Per docs/SWIFT-AGENT-STANDARD.md §7.5 — reusable views should include
-// previews for relevant states. CreateProfileForm covers two cleanly here:
+// previews for relevant states. ProfileForm covers two cleanly here:
 // empty form and populated-view-model (which makes the "Copy spec from"
 // dropdown have options). The submitting-with-progress and error states
-// require mutation of CreateProfileForm's private `@State` (isSubmitting,
+// require mutation of ProfileForm's private `@State` (isSubmitting,
 // errorMessage, progressLines); accessing those from outside the type
 // would need a preview-only internal initializer. Tracked as a small
 // follow-up rather than reshaping the form's API for previews.
@@ -723,15 +857,16 @@ private func previewViewModel(withProfiles profiles: [ColimaProfile] = []) -> Do
     return vm
 }
 
-#Preview("CreateProfileForm — empty") {
-    CreateProfileForm(
+#Preview("ProfileForm — empty") {
+    ProfileForm(
         viewModel: previewViewModel(),
+        profileToEdit: nil,
         onClose: {}
     )
 }
 
-#Preview("CreateProfileForm — with source profiles") {
-    CreateProfileForm(
+#Preview("ProfileForm — with source profiles") {
+    ProfileForm(
         viewModel: previewViewModel(withProfiles: [
             ColimaProfile(
                 id: "app",
@@ -754,6 +889,7 @@ private func previewViewModel(withProfiles profiles: [ColimaProfile] = []) -> Do
                 runtime: "docker"
             ),
         ]),
+        profileToEdit: nil,
         onClose: {}
     )
 }

@@ -143,6 +143,71 @@ final class DockerService {
         }
     }
 
+
+    // MARK: - Disk Usage
+    
+    func getProfileDiskUsage(_ profile: String) async -> Double? {
+        do {
+            let output = try await runCommand("colima", args: ["ssh", "-p", profile, "--", "sh", "-c", "cd / && df -h /"])
+            let lines = output.split(separator: "\n").map(String.init)
+            if lines.count >= 2 {
+                let parts = lines[1].split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+                if let useStr = parts.first(where: { $0.hasSuffix("%") }) {
+                    let number = useStr.replacingOccurrences(of: "%", with: "")
+                    return Double(number)
+                }
+            }
+        } catch {
+            AppLogger.log("Failed to get disk usage for profile \(profile): \(error)", level: .error)
+        }
+        return nil
+    }
+
+    func updateColimaProfile(
+        name: String,
+        cpus: Int? = nil,
+        memory: String? = nil,
+        disk: String? = nil,
+        runtime: String? = nil,
+        arch: String? = nil,
+        onLine: ((String) -> Void)? = nil
+    ) async -> String? {
+        _ = await stopColimaProfile(name)
+        
+        var args = ["start", name]
+        if let cpus = cpus {
+            args.append("--cpus")
+            args.append(String(cpus))
+        }
+        if let memory = memory, !memory.isEmpty {
+            args.append("--memory")
+            args.append(memory)
+        }
+        if let disk = disk, !disk.isEmpty {
+            args.append("--disk")
+            args.append(disk)
+        }
+        if let runtime = runtime, !runtime.isEmpty {
+            args.append("--runtime")
+            args.append(runtime)
+        }
+        if let arch = arch, !arch.isEmpty {
+            args.append("--arch")
+            args.append(arch)
+        }
+
+        do {
+            _ = try await runCommandStreaming("colima", args: args, onLine: onLine)
+            AppLogger.log("Updated Colima profile: \(name)", level: .info)
+            return nil
+        } catch {
+            let msg = (error as NSError).localizedDescription
+            AppLogger.log("Failed to update Colima profile \(name): \(msg)", level: .error)
+            let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "colima start \(name) failed (exit code \((error as NSError).code))" : trimmed
+        }
+    }
+
     func deleteColimaProfile(_ profile: String) async -> Bool {
         do {
             _ = try await runCommand("colima", args: ["delete", profile, "-f"])

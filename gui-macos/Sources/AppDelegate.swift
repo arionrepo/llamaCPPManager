@@ -9,6 +9,7 @@
 //
 
 import AppKit
+import UserNotifications
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -30,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         LifecycleLog.log("ui.app.did_finish_launching",
                          ["activation_policy": NSApp.activationPolicy().rawValue])
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         // Install a minimal main menu so standard keyboard shortcuts route correctly
         // for secondary windows (chat, preferences, model downloader, help, log
         // viewer). Without this, MenuBarExtra apps have NSApp.mainMenu == nil, which

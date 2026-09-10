@@ -26,6 +26,13 @@ struct GeneralPreferencesView: View {
 
                 Toggle("Show notifications", isOn: $preferences.showNotifications)
                     .help("Display system notifications for status changes")
+                    
+                VStack(alignment: .leading) {
+                    Text("Disk Warning Threshold: \(Int(preferences.colimaDiskWarningThreshold))%")
+                    Slider(value: $preferences.colimaDiskWarningThreshold, in: 50...99, step: 1)
+                }
+                .padding(.top, 4)
+                .help("Notify when a Colima profile's disk usage exceeds this percentage.")
             }
 
             Spacer()
