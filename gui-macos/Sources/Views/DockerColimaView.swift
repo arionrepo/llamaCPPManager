@@ -22,9 +22,6 @@ class DockerColimaViewModel: ObservableObject {
     private var notifiedProfiles: Set<String> = []
     private var refreshTask: Task<Void, Never>?
 
-    init() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
-    }
 
 
     func startPolling() {
@@ -558,14 +555,19 @@ struct ProfileForm: View {
         self.viewModel = viewModel
         self.profileToEdit = profileToEdit
         self.onClose = onClose
-        if let p = profileToEdit {
-            _profileName = State(initialValue: p.name)
-            _cpus = State(initialValue: p.cpus > 0 ? String(p.cpus) : "")
-            _memory = State(initialValue: Self.normalizeGiB(p.memory))
-            _disk = State(initialValue: Self.normalizeGiB(p.disk))
-            _runtime = State(initialValue: p.runtime.isEmpty ? "docker" : p.runtime)
-            _arch = State(initialValue: p.arch.isEmpty ? "aarch64" : p.arch)
-        }
+        
+        _profileName = State(initialValue: profileToEdit?.name ?? "")
+        _cpus = State(initialValue: (profileToEdit?.cpus ?? 0) > 0 ? String(profileToEdit!.cpus) : "")
+        _memory = State(initialValue: profileToEdit != nil ? Self.normalizeGiB(profileToEdit!.memory) : "")
+        _disk = State(initialValue: profileToEdit != nil ? Self.normalizeGiB(profileToEdit!.disk) : "")
+        _runtime = State(initialValue: profileToEdit?.runtime.isEmpty == false ? profileToEdit!.runtime : "docker")
+        _arch = State(initialValue: profileToEdit?.arch.isEmpty == false ? profileToEdit!.arch : "aarch64")
+        
+        _sourceProfile = State(initialValue: "— Colima defaults —")
+        _isSubmitting = State(initialValue: false)
+        _errorMessage = State(initialValue: nil)
+        _progressLines = State(initialValue: [])
+        _submitTask = State(initialValue: nil)
     }
 
     // Colima accepts memory as float GiB and disk as int GiB. Accept lenient
