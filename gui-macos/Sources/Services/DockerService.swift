@@ -148,7 +148,7 @@ final class DockerService {
     
     func getProfileDiskUsage(_ profile: String) async -> Double? {
         do {
-            let output = try await runCommand("colima", args: ["ssh", "-p", profile, "--", "df", "-h", "/"])
+            let output = try await runCommand("colima", args: ["ssh", "-p", profile, "--", "sh", "-c", "cd / && df -h /"])
             let lines = output.split(separator: "\n").map(String.init)
             if lines.count >= 2 {
                 let parts = lines[1].split(separator: " ", omittingEmptySubsequences: true).map(String.init)
