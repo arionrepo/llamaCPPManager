@@ -21,6 +21,10 @@ final class PreferencesManager: ObservableObject {
         didSet { save(showNotifications, forKey: "showNotifications") }
     }
 
+    @Published var colimaDiskWarningThreshold: Double {
+        didSet { save(colimaDiskWarningThreshold, forKey: "colimaDiskWarningThreshold") }
+    }
+
     // MARK: - Display Settings
 
     @Published var showStoppedModels: Bool {
@@ -95,6 +99,7 @@ final class PreferencesManager: ObservableObject {
 
         self.autoStartModels = defaults.bool(forKey: prefix + "autoStartModels")
         self.showNotifications = defaults.object(forKey: prefix + "showNotifications") as? Bool ?? true
+        self.colimaDiskWarningThreshold = defaults.object(forKey: prefix + "colimaDiskWarningThreshold") as? Double ?? 90.0
         self.showStoppedModels = defaults.object(forKey: prefix + "showStoppedModels") as? Bool ?? true
         self.showInfrastructure = defaults.object(forKey: prefix + "showInfrastructure") as? Bool ?? true
 
@@ -114,6 +119,7 @@ final class PreferencesManager: ObservableObject {
         refreshInterval = 10
         autoStartModels = false
         showNotifications = true
+        colimaDiskWarningThreshold = 90.0
         showStoppedModels = true
         showInfrastructure = true
         viewMode = .detailed
