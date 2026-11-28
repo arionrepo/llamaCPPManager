@@ -1,0 +1,347 @@
+# File: /Users/liborballaty/LocalProjects/GitHubProjectsDocuments/llamaCPPManager/tests/test_drive_nightly_repo_backup.py
+# Description: Hermetic tests for scripts/drive-nightly-repo-backup.sh. Every test builds throwaway
+#              test-repo-drive-backup-<random> repos (git config aidev.testRepo=true) under tmp_path and
+#              points the script at a temporary destination, state, log and staging dir. No real repo,
+#              no Google Drive, no live state is touched.
+# Author: Libor Ballaty <libor@arionetworks.com>, with Claude Opus 5.5 (llamacppmanager-lead-c5aba2, gfc-2026-11-28-drive-nightly)
+# Created: 2026-11-28
+
+import json
+import os
+import secrets
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(os.environ.get(
+    "DNRB_SCRIPT_UNDER_TEST",
+    Path(__file__).resolve().parent.parent / "scripts" / "drive-nightly-repo-backup.sh",
+))
+REAL_TAR = "/usr/bin/tar"
+ZSTD = "/opt/homebrew/bin/zstd"
+STRIP = ("FLEET_ID", "QUEUECTL_AGENT", "AGENT_NAME", "AIDEV_ORCH_REPO", "GIT_DIR", "GIT_WORK_TREE")
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+class Env:
+    def __init__(self, tmp: Path):
+        self.tmp = tmp
+        self.home = tmp / "home"
+        self.root = tmp / "roots" / "repos"
+        self.dotfiles = tmp / "roots" / "test-repo-drive-backup-dotfiles"
+        self.dest = tmp / "dest"
+        self.state = tmp / "state"
+        self.logs = tmp / "logs"
+        self.staging = tmp / "staging"
+        for d in (self.home, self.root):
+            d.mkdir(parents=True, exist_ok=True)
+        self.vars = {
+            "DNRB_ROOTS": f"repos={self.root}",
+            "DNRB_DOTFILES": str(self.dotfiles),
+            "DNRB_DOTFILES_MODE": "off",
+            "DNRB_DEST": str(self.dest),
+            "DNRB_REQUIRE_CLOUDSTORAGE": "0",
+            "DNRB_STATE_DIR": str(self.state),
+            "DNRB_LOG_DIR": str(self.logs),
+            "DNRB_STAGING": str(self.staging),
+            "DNRB_DRIVE_CHECK": "true",
+            "DNRB_MIN_FREE_GB": "1",
+            "DNRB_NOTIFY": "0",
+            "DNRB_NOW_HOUR": "02",
+        }
+
+    def run(self, *args, **overrides):
+        env = {k: v for k, v in os.environ.items() if k not in STRIP}
+        env.update({
+            "HOME": str(self.home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+        })
+        env.update(self.vars)
+        env.update({k: str(v) for k, v in overrides.items()})
+        return subprocess.run(["/bin/bash", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=120)
+
+    def make_repo(self, parent=None, name=None):
+        parent = parent or self.root
+        name = name or f"test-repo-drive-backup-{secrets.token_hex(4)}"
+        repo = parent / name
+        repo.mkdir(parents=True)
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "config", "aidev.testRepo", "true")
+        git(repo, "config", "user.name", "t")
+        git(repo, "config", "user.email", "t@example.invalid")
+        (repo / "a.txt").write_text("alpha\n")
+        git(repo, "add", "a.txt")
+        git(repo, "commit", "-q", "-m", "init")
+        return repo
+
+    def archive(self, label, name):
+        return self.dest / label / f"{name}.tar.zst"
+
+    def members(self, label, name):
+        out = subprocess.run(f"{ZSTD} -q -dc '{self.archive(label, name)}' | {REAL_TAR} -tf -",
+                             shell=True, check=True, capture_output=True, text=True).stdout
+        return {m.rstrip("/") for m in out.splitlines()}
+
+    def log_text(self):
+        return "".join(p.read_text() for p in self.logs.glob("*.log"))
+
+
+@pytest.fixture
+def e(tmp_path):
+    return Env(tmp_path)
+
+
+def test_first_run_archives_tracked_untracked_and_git_but_not_ignored_or_secrets(e):
+    repo = e.make_repo()
+    (repo / ".gitignore").write_text("data/\n")
+    (repo / "data").mkdir()
+    (repo / "data" / "big.bin").write_bytes(b"x" * 1000)
+    (repo / "new.txt").write_text("untracked\n")
+    (repo / ".env").write_text("SECRET=1\n")
+    (repo / ".env.example").write_text("SECRET=\n")
+    (repo / "key.pem").write_text("-----BEGIN-----\n")
+    r = e.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    m = e.members("repos", repo.name)
+    assert {"a.txt", "new.txt", ".gitignore", ".env.example", ".git/HEAD"} <= m
+    assert not {"data/big.bin", ".env", "key.pem"} & m
+    assert "secret_like_skipped=2" in e.log_text()
+
+
+def test_restore_roundtrip_matches_source(e, tmp_path):
+    repo = e.make_repo()
+    (repo / "dir").mkdir()
+    (repo / "dir" / "b.txt").write_text("bravo\n")
+    assert e.run().returncode == 0
+    out = tmp_path / "restore"
+    out.mkdir()
+    subprocess.run(f"{ZSTD} -q -dc '{e.archive('repos', repo.name)}' | {REAL_TAR} -xf - -C '{out}'",
+                   shell=True, check=True)
+    assert (out / "a.txt").read_text() == "alpha\n"
+    assert (out / "dir" / "b.txt").read_text() == "bravo\n"
+    assert git(out, "log", "--oneline").strip().endswith("init")
+
+
+def test_unchanged_repo_is_skipped(e):
+    repo = e.make_repo()
+    assert e.run().returncode == 0
+    before = e.archive("repos", repo.name).stat().st_mtime_ns
+    r = e.run()
+    assert r.returncode == 0
+    assert "SKIP unchanged" in r.stdout
+    assert e.archive("repos", repo.name).stat().st_mtime_ns == before
+
+
+def test_commit_triggers_rearchive(e):
+    repo = e.make_repo()
+    assert e.run().returncode == 0
+    (repo / "a.txt").write_text("changed\n")
+    git(repo, "commit", "-qam", "change")
+    r = e.run()
+    assert "INFO archived" in r.stdout
+
+
+def test_second_edit_of_already_modified_file_triggers_rearchive(e):
+    repo = e.make_repo()
+    (repo / "a.txt").write_text("edit one\n")
+    assert e.run().returncode == 0
+    (repo / "a.txt").write_text("edit number two\n")
+    os.utime(repo / "a.txt", (time.time() + 5, time.time() + 5))
+    r = e.run()
+    assert "INFO archived" in r.stdout
+
+
+def test_worktree_archive_has_no_git_dir(e):
+    repo = e.make_repo(parent=e.tmp / "elsewhere")
+    wt = e.root / f"test-repo-drive-backup-wt-{secrets.token_hex(3)}"
+    git(repo, "worktree", "add", "-q", str(wt), "-b", "wtbranch")
+    assert e.run().returncode == 0
+    m = e.members("repos", wt.name)
+    assert "a.txt" in m
+    assert not any(x == ".git" or x.startswith(".git/") for x in m)
+
+
+def test_plain_folder_excludes_heavy_dirs_and_secrets(e):
+    plain = e.root / "plainfolder"
+    (plain / "node_modules" / "pkg").mkdir(parents=True)
+    (plain / "node_modules" / "pkg" / "index.js").write_text("x")
+    (plain / "notes.md").write_text("n")
+    (plain / "id_rsa").write_text("k")
+    assert e.run().returncode == 0
+    m = e.members("repos", "plainfolder")
+    assert m == {"notes.md"}
+
+
+def test_drive_not_running_skips_with_exit_3(e):
+    e.make_repo()
+    r = e.run(DNRB_DRIVE_CHECK="false")
+    assert r.returncode == 3
+    assert "SKIP precondition subject=drive" in r.stdout
+    assert not e.dest.exists() or not any(e.dest.rglob("*.tar.zst"))
+    assert json.loads((e.logs / "last-run.json").read_text())["status"] == "skipped-precondition"
+
+
+def test_low_disk_skips_with_exit_3(e):
+    e.make_repo()
+    r = e.run(DNRB_MIN_FREE_GB="999999")
+    assert r.returncode == 3
+    assert "precondition subject=disk" in r.stdout
+
+
+def test_destination_outside_cloudstorage_refused_when_required(e):
+    e.make_repo()
+    r = e.run(DNRB_REQUIRE_CLOUDSTORAGE="1")
+    assert r.returncode == 3
+    assert "precondition subject=dest" in r.stdout
+
+
+def test_live_lock_skips(e):
+    e.make_repo()
+    (e.state / "lock").mkdir(parents=True)
+    holder = subprocess.Popen(["sleep", "30"])
+    try:
+        (e.state / "lock" / "pid").write_text(f"{holder.pid}\n")
+        r = e.run()
+    finally:
+        holder.kill()
+    assert r.returncode == 0
+    assert "SKIP lock-held" in r.stdout
+    assert not any(e.dest.rglob("*.tar.zst")) if e.dest.exists() else True
+
+
+def test_stale_lock_is_replaced(e):
+    repo = e.make_repo()
+    (e.state / "lock").mkdir(parents=True)
+    (e.state / "lock" / "pid").write_text("999999\n")
+    r = e.run()
+    assert r.returncode == 0
+    assert "WARN stale-lock" in r.stdout
+    assert e.archive("repos", repo.name).exists()
+    assert not (e.state / "lock").exists()
+
+
+def test_outside_window_with_recent_success_skips(e):
+    e.make_repo()
+    e.state.mkdir(parents=True, exist_ok=True)
+    now = int(time.time())
+    (e.state / "last_success_epoch").write_text(f"{now - 3600}\n")
+    r = e.run(DNRB_NOW_HOUR="14", DNRB_NOW_EPOCH=now)
+    assert r.returncode == 0
+    assert "SKIP outside-window" in r.stdout
+
+
+def test_outside_window_with_stale_backup_catches_up(e):
+    repo = e.make_repo()
+    e.state.mkdir(parents=True, exist_ok=True)
+    now = int(time.time())
+    (e.state / "last_success_epoch").write_text(f"{now - 40 * 3600}\n")
+    r = e.run(DNRB_NOW_HOUR="14", DNRB_NOW_EPOCH=now)
+    assert r.returncode == 0
+    assert "WARN stale-backup" in r.stdout
+    assert e.archive("repos", repo.name).exists()
+
+
+def test_count_mismatch_is_an_error_retried_once_and_leaves_dest_untouched(e, tmp_path):
+    repo = e.make_repo()
+    assert e.run().returncode == 0
+    good = e.archive("repos", repo.name).read_bytes()
+    fake = tmp_path / "fake-tar"
+    fake.write_text(f'#!/bin/bash\nif [ "$1" = "-tvf" ]; then exit 0; fi\nexec {REAL_TAR} "$@"\n')
+    fake.chmod(0o755)
+    (repo / "a.txt").write_text("changed\n")
+    git(repo, "commit", "-qam", "change")
+    r = e.run(DNRB_TAR=fake)
+    assert r.returncode == 2
+    assert r.stdout.count("ERROR archive-count-mismatch") == 2
+    assert "WARN retry" in r.stdout
+    assert e.archive("repos", repo.name).read_bytes() == good
+    assert json.loads((e.logs / "last-run.json").read_text())["status"] == "partial-failure"
+
+
+def test_failure_does_not_record_last_success(e, tmp_path):
+    e.make_repo()
+    fake = tmp_path / "fake-tar"
+    fake.write_text(f'#!/bin/bash\nif [ "$1" = "-tvf" ]; then exit 0; fi\nexec {REAL_TAR} "$@"\n')
+    fake.chmod(0o755)
+    assert e.run(DNRB_TAR=fake).returncode == 2
+    assert not (e.state / "last_success_epoch").exists()
+
+
+def test_removed_repo_keeps_archive_and_warns(e):
+    import shutil
+    repo = e.make_repo()
+    assert e.run().returncode == 0
+    shutil.rmtree(repo)
+    r = e.run()
+    assert r.returncode == 0
+    assert "WARN orphan-archive" in r.stdout
+    assert e.archive("repos", repo.name).exists()
+
+
+def test_prune_dry_run_keeps_and_apply_deletes(e):
+    import shutil
+    repo = e.make_repo()
+    assert e.run().returncode == 0
+    shutil.rmtree(repo)
+    r = e.run("prune")
+    assert "would-prune" in r.stdout
+    assert e.archive("repos", repo.name).exists()
+    r = e.run("prune", "--apply")
+    assert r.returncode == 0
+    assert "INFO pruned" in r.stdout
+    assert not e.archive("repos", repo.name).exists()
+
+
+def test_dry_run_writes_nothing_to_dest_or_state(e):
+    repo = e.make_repo()
+    r = e.run("--dry-run")
+    assert r.returncode == 0
+    assert "would-archive" in r.stdout
+    assert not e.archive("repos", repo.name).exists()
+    assert not list((e.state / "repos").glob("*.fp")) if (e.state / "repos").exists() else True
+    assert not (e.state / "last_success_epoch").exists()
+
+
+@pytest.mark.parametrize("mode,expect_coord,expect_archive", [
+    ("proposal", True, True),
+    ("git-only", False, True),
+    ("off", False, False),
+])
+def test_dotfiles_mode_switch(e, mode, expect_coord, expect_archive):
+    dot = e.make_repo(parent=e.dotfiles.parent, name=e.dotfiles.name)
+    (dot / ".gitignore").write_text(".coordination/\n")
+    (dot / ".coordination" / "fleets").mkdir(parents=True)
+    (dot / ".coordination" / "fleets" / "mailbox.md").write_text("m")
+    r = e.run(DNRB_DOTFILES_MODE=mode)
+    assert r.returncode == 0, r.stdout + r.stderr
+    arch = e.archive("dotfiles", dot.name)
+    assert arch.exists() == expect_archive
+    if expect_archive:
+        assert ("coordination/fleets/mailbox.md" in " ".join(e.members("dotfiles", dot.name))) == expect_coord
+
+
+def test_bad_dotfiles_mode_is_usage_error(e):
+    assert e.run(DNRB_DOTFILES_MODE="bogus").returncode == 4
+
+
+def test_missing_root_is_logged_error_not_crash(e):
+    repo = e.make_repo()
+    r = e.run(DNRB_ROOTS=f"repos={e.root}:ghost={e.tmp / 'nope'}")
+    assert r.returncode == 2
+    assert "ERROR root-missing subject=ghost" in r.stdout
+    assert e.archive("repos", repo.name).exists()
+
+
+def test_every_run_writes_last_run_json_and_log(e):
+    e.make_repo()
+    assert e.run().returncode == 0
+    data = json.loads((e.logs / "last-run.json").read_text())
+    assert data["status"] == "ok" and data["archived"] == 1 and data["failed"] == 0
+    assert "INFO finish" in e.log_text()

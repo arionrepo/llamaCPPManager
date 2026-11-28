@@ -6,6 +6,24 @@ is in the repo's `VERSION` file. Use `/version-bump` or
 
 ## [Unreleased]
 
+## [2026.11.28.1] - 2026-11-28
+
+### Added
+
+- **`scripts/drive-nightly-repo-backup.sh`: nightly per-repo backup into Google Drive.**
+  - **What it backs up:** each repo under `~/LocalProjects/GitHubProjectsDocuments` (plus `~/.ai-dev-dotfiles`, controlled by `DNRB_DOTFILES_MODE`), as one `<repo>.tar.zst` in `My Drive/MacBookPro_Backup/repos-nightly/`.
+  - **Not a full restore:** git-ignored files (`.env` and other secrets, databases, indexes, builds, dumps) and secret-looking filenames are deliberately left out.
+  - **Resilience:**
+    - a lock, with stale-lock recovery;
+    - a 01:00–06:00 window, plus a catch-up run when the last success is more than 36 hours old;
+    - precondition checks: Drive is running, the destination is a Drive mount and writable, there's enough free disk, and the tools are present;
+    - only repos whose fingerprint changed are re-archived;
+    - each archive is checked with `zstd -t` and an entry count, retried once on failure, and put in place by an atomic rename.
+  - **Never deletes at the destination**, except through `prune --apply`, which has a dry-run default.
+  - **Logs:** `~/Library/Logs/drive-nightly-repo-backup/` plus `last-run.json`, with a macOS notification on errors or skipped preconditions.
+  - **Plan:** `docs/plans/DRIVE-NIGHTLY-REPO-BACKUP-PLAN.md`.
+  - **Tests:** `tests/test_drive_nightly_repo_backup.py` (25 hermetic tests, using throwaway test repos only).
+
 ## [2026.08.06.3] - 2026-08-06
 
 ### Fixed
