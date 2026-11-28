@@ -1,0 +1,9 @@
+# File: /Users/liborballaty/LocalProjects/GitHubProjectsDocuments/llamaCPPManager/.worktree-config
+# Description: Per-repo config for ~/.ai-dev-dotfiles/tools/setup-worktree.sh (schema: ~/.ai-dev-dotfiles/docs/worktree-config.schema.md)
+# Author: Libor Ballaty <libor@arionetworks.com>, with Claude Opus 5.5 (llamacppmanager-lead-c5aba2, gfc-2026-11-28-llamacpp-night-sync)
+# Created: 2026-11-28
+WT_BASE_BRANCH=main
+WT_NAME_TEMPLATE='%R-%C-%W'
+WT_POST_CREATE=''
+WT_CREDS=''
+WT_PROFILE=none
