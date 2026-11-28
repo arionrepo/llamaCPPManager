@@ -7,7 +7,12 @@
 **Last Updated:** 2026-11-28
 **Last Updated By:** Claude Opus 5.5 (llamacppmanager-lead-c5aba2)
 
-**Status:** DRAFT — nothing built or installed yet.
+**Status:** ACCEPTED by the global fleet controller on 2026-11-28 at 22:32Z (`gfc-2026-11-28-drive-nightly`). Being built and tested in a throwaway location; nothing installed.
+
+> **This archive is NOT a full restore.** It deliberately leaves out every git-ignored file: `.env` files and other
+> secrets, databases, indexes, build outputs and dumps. It also leaves out any file whose name looks like a secret
+> (§4). Restoring from it gives you your source, uncommitted work and git history, but not your secrets or data.
+> Back those up separately.
 
 ---
 
@@ -133,8 +138,15 @@ No supported command-line or settings-file method was found. The backup roots li
 
 The copies already uploaded stay under **Other computers** at drive.google.com until they are deleted there.
 
-## 10. Open questions
+## 10. Decisions (controller, 2026-11-28 22:32Z)
 
-1. **Operator:** is it acceptable that `.env` secrets and other git-ignored files aren't backed up by this job (§4)?
-2. **ai-dev-dotfiles lead, through the controller:** what should the dotfiles archive include? In particular `.coordination/`.
-3. **Operator:** should the job wake the Mac for the 02:30 run (`pmset repeat wakeorpoweron`), or rely on the 36-hour catch-up?
+1. **Git-ignored files, including `.env`, are not backed up.** Accepted under SEC-2026-09-08 and the standard rule that secret-looking files are never copied.
+   - The script also drops files with secret-looking names even when git tracks them: `.env`, `.env.*` (except `.example`, `.sample`, `.template`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `*.keystore`, `credentials*.json`, `service-account*.json`.
+   - Each skipped file is counted in the log.
+   - A separate encrypted backup of secrets would be a new item.
+2. **`~/.ai-dev-dotfiles` contents:** the question is with the ai-dev-dotfiles lead. Until they answer, the job uses one switch, `DNRB_DOTFILES_MODE`:
+   - `proposal` (default): the git-aware set, plus `.git`, plus the git-ignored `.coordination/`.
+   - `git-only`: the git-aware set plus `.git`.
+   - `off`: the dotfiles folder isn't backed up.
+   - Risk: `.coordination/` contains live SQLite files, which a nightly copy can capture in the middle of a write.
+3. **No power-schedule change.** The launch agent runs at 02:30 when the Mac is awake, and the 36-hour catch-up covers a missed night.
