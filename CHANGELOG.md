@@ -6,6 +6,22 @@ is in the repo's `VERSION` file. Use `/version-bump` or
 
 ## [Unreleased]
 
+## [2026.11.29.2] - 2026-11-29
+
+### Security
+
+- **The dotfiles archive is now an allow-list with a never-leave filter.** Before this, `proposal` mode archived every git-tracked file, which put the tracked `.claude-w/profiles/xllmarioncomply-dev.json` (a profile carrying a plaintext password) into the step-3 archive in Drive. Reported on 2026-11-29; deletion of that archive is held for the operator.
+  - **Allowed on top of the git-aware set and `.git`:**
+    - `.coordination/`, except `ci/` and the raw `coordination.db*` files;
+    - the four `*-w/profiles` folders;
+    - `.codex/memories/`, `.claude/projects/*/memory/`, `.llm_sessions/`, `plans/artifacts/` and `.agent/`.
+  - **`coordination.db`** is archived only as a `sqlite3 .backup` snapshot that passed `PRAGMA integrity_check`. It is never read raw.
+  - **The never-leave filter** (the owner's list, plus `.coordination/ci/`) applies in every dotfiles mode, including to tracked files.
+  - **Session transcripts and live SQLite state** are dropped.
+  - **Live check** against the real `~/.ai-dev-dotfiles`, archive written to `/tmp` only: 11,302 entries, 20 never-leave paths dropped, 0 never-leave paths in the manifest.
+  - **Caveat:** `.git` still carries the history of any tracked secret. Only rewriting the history or changing the credential removes that.
+  - **Tests:** two isolated manifest tests added (29 total). Mutation-checked: disabling the filter makes them fail.
+
 ## [2026.11.29.1] - 2026-11-29
 
 ### Fixed

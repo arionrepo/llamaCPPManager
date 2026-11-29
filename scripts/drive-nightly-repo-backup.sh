@@ -33,8 +33,20 @@ DNRB_NOW_EPOCH="${DNRB_NOW_EPOCH:-$(date +%s)}"
 DNRB_NOW_HOUR="${DNRB_NOW_HOUR:-$(date +%H)}"
 DNRB_TAR="${DNRB_TAR:-/usr/bin/tar}"
 DNRB_ZSTD="${DNRB_ZSTD:-/opt/homebrew/bin/zstd}"
+DNRB_SQLITE="${DNRB_SQLITE:-/usr/bin/sqlite3}"
 
 EXCLUDE_DIRS="node_modules .venv venv target __pycache__ .next DerivedData .build .gradle .pytest_cache .mypy_cache .cache"
+
+# Dotfiles allow-list (owner: ai-dev-dotfiles lead, 2026-11-28 22:57Z and 2026-11-29 21:51Z). Only these
+# git-ignored subtrees are added on top of the git-aware set; `.claude/projects/*/memory` is globbed.
+DOTFILES_ALLOW_SUBTREES=".coordination .claude-w/profiles .codex-w/profiles .agy-w/profiles .hermes-w/profiles .codex/memories .llm_sessions plans/artifacts .agent"
+# Relative paths that must never leave the machine, applied to every dotfiles path in every mode,
+# tracked or not. coordination.db is excluded raw and added only as a sqlite .backup snapshot.
+DOTFILES_NEVER_LEAVE_RE='^\.codex/auth\.json|^\.codex/config\.toml$|^\.gemini/oauth_creds\.json$|^\.gemini/google_accounts\.json$|^\.hermes/\.env|^\.hermes/auth\.json$|^\.claude/\.credentials|^\.claude/\.claude\.json$|^\.claude/remote-settings|policy-limits|^\.claude/history\.jsonl$|^\.codex/history\.jsonl$|^\.hermes/\.hermes_history$|^\.gemini/history|^\.(claude|codex|agy|hermes)-w/profiles/xllmarioncomply-(dev|assessment-redesign-dev|sessionsplit-dev)\.json$|^\.coordination/ci(/|$)|^\.coordination/coordination\.db'
+# Bulky or live state the owner asked to drop.
+DOTFILES_DROP_RE='^\.claude/projects/.*\.jsonl$|^\.claude/file-history/|^\.codex/(sessions|archived_sessions|packages|vendor_imports)/|^\.hermes/(sessions|node|hermes-agent|installs)/|^\.(codex|hermes)/(.*/)?([^/]*\.sqlite[^/]*|state\.db[^/]*)$|^graphify-out/cache/'
+DOTFILES_ENTRY=0
+SNAPSHOT_DB=""
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 MODE="run"
 PRUNE_APPLY=0
@@ -205,13 +217,35 @@ filter_paths() {
   ')
 }
 
+# Dotfiles only: drops never-leave paths and owner-dropped state from a NUL list; the never-leave count
+# goes to the file named in $1.
+dotfiles_filter() {
+  DNRB_NL="$1" DNRB_NL_RE="$DOTFILES_NEVER_LEAVE_RE" DNRB_DROP_RE="$DOTFILES_DROP_RE" perl -0 -ne '
+    BEGIN { $n = 0; $nl = qr/$ENV{DNRB_NL_RE}/; $dr = qr/$ENV{DNRB_DROP_RE}/ }
+    chomp;
+    if ($_ =~ $nl) { $n++; next }
+    next if $_ =~ $dr;
+    print "$_\0";
+    END { open(my $f, ">", $ENV{DNRB_NL}) or die; print $f "$n\n"; close $f }
+  '
+}
+
 # Writes the entry's NUL-separated relative path list to stdout and sets ENTRY_KIND.
 # $2 = extra git-ignored subdirectories to include (space separated), only for self roots.
 list_entry() {
   local dir="$1" extra="${2:-}" dropfile="$3" d sub prune_expr=""
   for d in $EXCLUDE_DIRS; do prune_expr="$prune_expr -name $d -o"; done
   prune_expr="${prune_expr% -o}"
-  if [ -d "$dir/.git" ]; then
+  if [ -d "$dir/.git" ] && [ "$DOTFILES_ENTRY" = "1" ]; then
+    ENTRY_KIND="dotfiles"
+    {
+      git -C "$dir" ls-files -co --exclude-standard -z 2>/dev/null
+      for sub in $extra; do
+        [ -e "$dir/$sub" ] && printf '%s\0' "$sub"
+      done
+    } | filter_paths "$dir" "$dropfile" | dotfiles_filter "$dropfile.nl"
+    printf '.git\0'
+  elif [ -d "$dir/.git" ]; then
     ENTRY_KIND="repo"
     {
       git -C "$dir" ls-files -co --exclude-standard -z 2>/dev/null
@@ -238,6 +272,7 @@ expected_count() {
     g="$(find "$dir/.git" ! -type d ! -type s ! -type p 2>/dev/null | wc -l | tr -d ' ')"
     n=$((n + g))
   fi
+  [ -n "$SNAPSHOT_DB" ] && n=$((n + 1))
   echo "$n"
 }
 
@@ -256,10 +291,19 @@ fingerprint() {
 
 build_and_verify() {
   local dir="$1" listfile="$2" out="$3" rc got want
-  rm -f "$out" "$out.err"
-  (cd "$dir" && "$DNRB_TAR" --null -T "$listfile" -cf - 2>>"$out.err") |
-    "$DNRB_ZSTD" -q -T0 -3 -o "$out" 2>>"$out.err"
+  rm -f "$out" "$out.err" "$out.tar"
+  (cd "$dir" && "$DNRB_TAR" --null -T "$listfile" -cf "$out.tar" 2>>"$out.err")
   rc=$?
+  if [ $rc -eq 0 ] && [ -n "$SNAPSHOT_DB" ]; then
+    "$DNRB_TAR" -rf "$out.tar" -C "$(dirname "$SNAPSHOT_DB")" \
+      -s ",^$(basename "$SNAPSHOT_DB")\$,.coordination/coordination.db," "$(basename "$SNAPSHOT_DB")" 2>>"$out.err"
+    rc=$?
+  fi
+  if [ $rc -eq 0 ]; then
+    "$DNRB_ZSTD" -q -T0 -3 "$out.tar" -o "$out" 2>>"$out.err"
+    rc=$?
+  fi
+  rm -f "$out.tar"
   if [ $rc -ne 0 ]; then
     log ERROR archive-build "$dir" "rc=$rc $(head -c 300 "$out.err" 2>/dev/null | tr '\n' ' ')"
     return 1
@@ -285,22 +329,25 @@ process_entry() {
   local out="$DNRB_STAGING/$label.$name.tar.zst" destdir="$DNRB_DEST/$label"
   mkdir -p "$DNRB_STATE_DIR/$label"
   echo 0 >"$dropfile"
+  echo 0 >"$dropfile.nl"
   list_entry "$dir" "$extra" "$dropfile" >"$listfile"
   dropped="$(cat "$dropfile" 2>/dev/null || echo 0)"
+  dropped="$dropped never_leave_skipped=$(cat "$dropfile.nl" 2>/dev/null || echo 0)"
+  rm -f "$dropfile.nl"
   count="$(perl -0 -ne 'END { print $. + 0 }' "$listfile")"
   if [ "$count" = "0" ]; then
     log SKIP empty "$label/$name" "kind=$ENTRY_KIND no files"
-    rm -f "$listfile" "$dropfile"; return 0
+    rm -f "$listfile" "$dropfile" "$dropfile.nl"; return 0
   fi
   fp="$(fingerprint "$dir" "$listfile")"
   if [ -f "$fpfile" ] && [ "$(cat "$fpfile")" = "$fp" ]; then
     UNCHANGED=$((UNCHANGED + 1))
     log SKIP unchanged "$label/$name" "kind=$ENTRY_KIND"
-    rm -f "$listfile" "$dropfile"; return 0
+    rm -f "$listfile" "$dropfile" "$dropfile.nl"; return 0
   fi
   if [ "$MODE" = "dry-run" ]; then
     log INFO would-archive "$label/$name" "kind=$ENTRY_KIND entries=$count secret_like_skipped=$dropped"
-    ARCHIVED=$((ARCHIVED + 1)); rm -f "$listfile" "$dropfile"; return 0
+    ARCHIVED=$((ARCHIVED + 1)); rm -f "$listfile" "$dropfile" "$dropfile.nl"; return 0
   fi
   for attempt in 1 2; do
     if build_and_verify "$dir" "$listfile" "$out"; then ok=0; break; fi
@@ -310,17 +357,17 @@ process_entry() {
     fi
   done
   if [ "$ok" != "0" ]; then
-    FAILED=$((FAILED + 1)); rm -f "$out" "$out.err" "$listfile" "$dropfile"; return 1
+    FAILED=$((FAILED + 1)); rm -f "$out" "$out.err" "$listfile" "$dropfile" "$dropfile.nl"; return 1
   fi
   if ! mkdir -p "$destdir" || ! cp "$out" "$destdir/$name.tar.zst.partial" || ! mv -f "$destdir/$name.tar.zst.partial" "$destdir/$name.tar.zst"; then
     log ERROR dest-write "$label/$name" "could not place archive in $destdir"
-    FAILED=$((FAILED + 1)); rm -f "$out" "$listfile" "$dropfile"; return 1
+    FAILED=$((FAILED + 1)); rm -f "$out" "$listfile" "$dropfile" "$dropfile.nl"; return 1
   fi
   size="$(stat -f %z "$out")"
   BYTES=$((BYTES + size)); ARCHIVED=$((ARCHIVED + 1))
   fingerprint "$dir" "$listfile" >"$fpfile"
   log INFO archived "$label/$name" "kind=$ENTRY_KIND entries=$count bytes=$size secret_like_skipped=$dropped"
-  rm -f "$out" "$listfile" "$dropfile"
+  rm -f "$out" "$listfile" "$dropfile" "$dropfile.nl"
   return 0
 }
 
@@ -353,9 +400,29 @@ backup_dotfiles() {
   if [ ! -d "$DNRB_DOTFILES" ]; then
     log ERROR root-missing dotfiles "$DNRB_DOTFILES"; FAILED=$((FAILED + 1)); return 0
   fi
-  local extra=""
-  [ "$DNRB_DOTFILES_MODE" = "proposal" ] && extra=".coordination"
+  local extra="" m snap="$DNRB_STAGING/dotfiles-coordination.db" db="$DNRB_DOTFILES/.coordination/coordination.db"
+  DOTFILES_ENTRY=1
+  SNAPSHOT_DB=""
+  if [ "$DNRB_DOTFILES_MODE" = "proposal" ]; then
+    extra="$DOTFILES_ALLOW_SUBTREES"
+    for m in "$DNRB_DOTFILES"/.claude/projects/*/memory; do
+      [ -d "$m" ] && extra="$extra ${m#"$DNRB_DOTFILES"/}"
+    done
+    if [ -f "$db" ]; then
+      rm -f "$snap"
+      if "$DNRB_SQLITE" "$db" ".backup '$snap'" 2>/dev/null &&
+         [ "$("$DNRB_SQLITE" "$snap" 'PRAGMA integrity_check;' 2>/dev/null)" = "ok" ]; then
+        SNAPSHOT_DB="$snap"
+      else
+        log ERROR db-snapshot dotfiles "sqlite .backup or integrity_check failed for $db"
+        FAILED=$((FAILED + 1)); DOTFILES_ENTRY=0; rm -f "$snap"; return 0
+      fi
+    fi
+  fi
   process_entry "dotfiles" "$DNRB_DOTFILES" "$(basename "$DNRB_DOTFILES")" "$extra" || true
+  DOTFILES_ENTRY=0
+  SNAPSHOT_DB=""
+  rm -f "$snap"
 }
 
 orphan_report() {

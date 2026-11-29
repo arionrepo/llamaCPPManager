@@ -144,9 +144,20 @@ The copies already uploaded stay under **Other computers** at drive.google.com u
    - The script also drops files with secret-looking names even when git tracks them: `.env`, `.env.*` (except `.example`, `.sample`, `.template`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `*.keystore`, `credentials*.json`, `service-account*.json`.
    - Each skipped file is counted in the log.
    - A separate encrypted backup of secrets would be a new item.
-2. **`~/.ai-dev-dotfiles` contents:** the question is with the ai-dev-dotfiles lead. Until they answer, the job uses one switch, `DNRB_DOTFILES_MODE`:
-   - `proposal` (default): the git-aware set, plus `.git`, plus the git-ignored `.coordination/`.
-   - `git-only`: the git-aware set plus `.git`.
-   - `off`: the dotfiles folder isn't backed up.
-   - Risk: `.coordination/` contains live SQLite files, which a nightly copy can capture in the middle of a write.
+2. **`~/.ai-dev-dotfiles` contents.** The owner answered on 2026-11-28 at 22:57Z and added an exclusion on 2026-11-29 at 21:51Z. `DNRB_DOTFILES_MODE` now has three settings:
+   - **`proposal`** (the default) is an **allow-list**:
+     - the git-aware set, plus `.git`;
+     - `.coordination/`, except `ci/`, with `coordination.db` included only as a `sqlite3 .backup` snapshot that passed its integrity check;
+     - the four `*-w/profiles` folders;
+     - `.codex/memories/`, `.claude/projects/*/memory/`, `.llm_sessions/`, `plans/artifacts/` and `.agent/`.
+   - **`git-only`:** the git-aware set plus `.git`.
+   - **`off`:** the dotfiles folder isn't backed up.
+   - **In every mode, the never-leave filter drops:**
+     - credentials and auth files;
+     - command histories;
+     - the three profiles carrying plaintext passwords, in all four harness folders;
+     - `.coordination/ci/`.
+   - Session transcripts and live SQLite state are always dropped.
+   - **Incident, 2026-11-29:** the step-3 archive was built before the allow-list existed. It contains the tracked `xllmarioncomply-dev.json`. Deleting it is the operator's decision. The backup stays paused.
+   - **Residual risk:** `.git` carries the history of any tracked secret. Excluding the file doesn't remove it from the history; only rewriting the history or changing the credential does.
 3. **No power-schedule change.** The launch agent runs at 02:30 when the Mac is awake, and the 36-hour catch-up covers a missed night.

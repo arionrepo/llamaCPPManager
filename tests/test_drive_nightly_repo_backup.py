@@ -355,6 +355,71 @@ def test_dotfiles_mode_switch(e, mode, expect_coord, expect_archive):
         assert ("coordination/fleets/mailbox.md" in " ".join(e.members("dotfiles", dot.name))) == expect_coord
 
 
+NEVER_LEAVE = [
+    ".codex/auth.json", ".codex/auth.json.bak", ".codex/config.toml", ".gemini/oauth_creds.json",
+    ".gemini/google_accounts.json", ".hermes/.env", ".hermes/.env.bak-1", ".hermes/auth.json",
+    ".claude/.credentials.json", ".claude/.claude.json", ".claude/remote-settings.json", "policy-limits.json",
+    ".claude/history.jsonl", ".codex/history.jsonl", ".hermes/.hermes_history", ".gemini/history",
+    ".claude-w/profiles/xllmarioncomply-dev.json", ".codex-w/profiles/xllmarioncomply-dev.json",
+    ".agy-w/profiles/xllmarioncomply-assessment-redesign-dev.json",
+    ".hermes-w/profiles/xllmarioncomply-sessionsplit-dev.json",
+    ".coordination/ci/receipt.json", ".coordination/coordination.db-wal",
+]
+ALLOWED = [
+    ".claude-w/profiles/ok-dev.json", ".coordination/fleets/a.md", ".codex/memories/m.md",
+    ".claude/projects/p1/memory/MEMORY.md", ".agent/x.md", "plans/artifacts/a.txt", ".llm_sessions/s.md",
+]
+DROPPED = [".claude/projects/p1/session.jsonl", ".codex/sessions/s.json", ".codex/state.sqlite", ".claude/file-history/f"]
+
+
+def make_dotfiles(e):
+    dot = e.make_repo(parent=e.dotfiles.parent, name=e.dotfiles.name)
+    (dot / ".gitignore").write_text("\n".join([
+        ".codex/", ".gemini/", ".hermes/", ".claude/", "policy-limits.json", ".coordination/", ".agent/",
+        "plans/artifacts/", ".llm_sessions/", ".codex-w/", ".agy-w/", ".hermes-w/", ""]))
+    for rel in NEVER_LEAVE + ALLOWED + DROPPED:
+        p = dot / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x\n")
+    git(dot, "add", ".gitignore")
+    git(dot, "add", "-f", ".claude-w/profiles/xllmarioncomply-dev.json", ".claude-w/profiles/ok-dev.json")
+    git(dot, "commit", "-qm", "profiles")
+    subprocess.run(["/usr/bin/sqlite3", str(dot / ".coordination" / "coordination.db"),
+                    "create table t(v text); insert into t values ('row1');"], check=True)
+    return dot
+
+
+def test_dotfiles_allow_list_manifest_has_no_never_leave_paths(e, tmp_path):
+    dot = make_dotfiles(e)
+    r = e.run(DNRB_DOTFILES_MODE="proposal")
+    assert r.returncode == 0, r.stdout + r.stderr
+    m = e.members("dotfiles", dot.name)
+    leaked = [p for p in NEVER_LEAVE if p in m]
+    assert leaked == [], f"never-leave paths in archive: {leaked}"
+    assert not any(x.startswith(".coordination/ci") for x in m)
+    assert set(ALLOWED) <= m
+    assert not set(DROPPED) & m
+    assert {"a.txt", ".gitignore", ".git/HEAD", ".coordination/coordination.db"} <= m
+    assert "never_leave_skipped=" in r.stdout and "never_leave_skipped=0" not in r.stdout
+    out = tmp_path / "restore"
+    out.mkdir()
+    subprocess.run(f"{ZSTD} -q -dc '{e.archive('dotfiles', dot.name)}' | {REAL_TAR} -xf - -C '{out}'",
+                   shell=True, check=True)
+    rows = subprocess.run(["/usr/bin/sqlite3", str(out / ".coordination" / "coordination.db"), "select v from t;"],
+                          check=True, capture_output=True, text=True).stdout.strip()
+    assert rows == "row1"
+
+
+def test_dotfiles_git_only_mode_still_drops_tracked_never_leave_profile(e):
+    dot = make_dotfiles(e)
+    r = e.run(DNRB_DOTFILES_MODE="git-only")
+    assert r.returncode == 0, r.stdout + r.stderr
+    m = e.members("dotfiles", dot.name)
+    assert ".claude-w/profiles/xllmarioncomply-dev.json" not in m
+    assert ".claude-w/profiles/ok-dev.json" in m
+    assert not any(x.startswith(".coordination") for x in m)
+
+
 def test_bad_dotfiles_mode_is_usage_error(e):
     assert e.run(DNRB_DOTFILES_MODE="bogus").returncode == 4
 
