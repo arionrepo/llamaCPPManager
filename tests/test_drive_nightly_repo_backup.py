@@ -25,7 +25,10 @@ STRIP = ("FLEET_ID", "QUEUECTL_AGENT", "AGENT_NAME", "AIDEV_ORCH_REPO", "GIT_DIR
 
 
 def git(cwd, *args):
-    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed in {cwd}: {r.stdout}{r.stderr}")
+    return r.stdout
 
 
 class Env:
@@ -166,6 +169,31 @@ def test_worktree_archive_has_no_git_dir(e):
     m = e.members("repos", wt.name)
     assert "a.txt" in m
     assert not any(x == ".git" or x.startswith(".git/") for x in m)
+
+
+def test_untracked_nested_repo_is_expanded_into_files(e):
+    repo = e.make_repo()
+    nested = e.make_repo(parent=repo, name="test-repo-drive-backup-nested")
+    (nested / "node_modules").mkdir()
+    (nested / "node_modules" / "x.js").write_text("x")
+    r = e.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    m = e.members("repos", repo.name)
+    assert f"{nested.name}/a.txt" in m
+    assert f"{nested.name}/.git/HEAD" in m
+    assert f"{nested.name}/node_modules/x.js" not in m
+
+
+def test_empty_submodule_gitlink_does_not_break_count(e):
+    repo = e.make_repo()
+    sha = git(repo, "rev-parse", "HEAD").strip()
+    (repo / "emptysub").mkdir()
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{sha},emptysub")
+    git(repo, "commit", "-qm", "add gitlink")
+    r = e.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "archive-count-mismatch" not in r.stdout
+    assert e.archive("repos", repo.name).exists()
 
 
 def test_plain_folder_excludes_heavy_dirs_and_secrets(e):

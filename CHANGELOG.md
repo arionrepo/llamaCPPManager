@@ -6,6 +6,19 @@ is in the repo's `VERSION` file. Use `/version-bump` or
 
 ## [Unreleased]
 
+## [2026.11.29.1] - 2026-11-29
+
+### Fixed
+
+- **Nightly repo backup no longer fails on repos that contain nested repos or submodules.**
+  - **Cause:** git lists embedded repos and submodules as directory paths, and the script assumed it lists only files.
+    - Where the directory had content, tar pulled in everything inside it, so the archive held more files than expected (`geo-seo-claude`, `gitAndGithubTraining`, `personal-brand`).
+    - Where it was an empty uninitialised submodule, tar stored only a directory, so the archive held fewer (`buzzclone`, `xLLMArionComply`, `xLLMArionComply-fix-pwtriage`).
+  - **Effect:** archive verification correctly rejected all six in the first real run on 2026-11-28 (174 of 180 archived).
+  - **Fix:** listed directories are now expanded into their files, with heavy dirs pruned and secret-looking names dropped. Sockets and fifos are skipped. The `.git` count ignores sockets.
+  - **Re-run:** 16 archived, 164 unchanged, 0 failed.
+  - **Tests:** two regression tests added (27 total). Both fail on the previous script.
+
 ## [2026.11.28.1] - 2026-11-28
 
 ### Added

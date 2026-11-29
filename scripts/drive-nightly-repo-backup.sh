@@ -161,21 +161,46 @@ in_window_or_stale() {
   return 1
 }
 
-# Reads NUL-separated relative paths on stdin; drops ones that are missing or have a secret-looking
-# basename; writes survivors NUL-separated on stdout and the dropped count to $1.
+# Reads NUL-separated relative paths on stdin and writes only regular files and symlinks, NUL-separated.
+# Git lists nested repos and submodules as directory paths; those are expanded into their files
+# (heavy dirs pruned), so tar never recurses on its own and the archive count stays exact.
+# Missing paths, sockets, fifos and secret-looking basenames are dropped; the dropped-secret count
+# goes to the file named in $2.
 filter_paths() {
   local dir="$1" dropfile="$2"
-  (cd "$dir" && DNRB_DROPFILE="$dropfile" perl -0 -ne '
-    BEGIN { $d = 0 }
+  (cd "$dir" && DNRB_DROPFILE="$dropfile" DNRB_EXCLUDE_DIRS="$EXCLUDE_DIRS" perl -MFile::Find -0 -ne '
+    BEGIN { $d = 0; %ex = map { $_ => 1 } split " ", $ENV{DNRB_EXCLUDE_DIRS} }
+    sub secretish {
+      my ($b) = $_[0] =~ m{([^/]+)$};
+      return ($b =~ /^\.env(\..+)?$/ && $b !~ /\.(example|sample|template)$/)
+          || $b =~ /\.(pem|key|p12|pfx|keystore)$/i
+          || $b =~ /^id_(rsa|ed25519|ecdsa|dsa)/
+          || $b =~ /^credentials.*\.json$/i
+          || $b =~ /^service-account.*\.json$/i;
+    }
+    sub emit {
+      my $p = shift;
+      return if -S $p || -p $p;
+      return unless -l $p || -f $p;
+      if (secretish($p)) { $d++; return }
+      print "$p\0";
+    }
     chomp;
+    s{/+$}{};
     next unless -e $_ || -l $_;
-    my ($b) = m{([^/]+)$};
-    if ($b =~ /^\.env(\..+)?$/ && $b !~ /\.(example|sample|template)$/
-        || $b =~ /\.(pem|key|p12|pfx|keystore)$/i
-        || $b =~ /^id_(rsa|ed25519|ecdsa|dsa)/
-        || $b =~ /^credentials.*\.json$/i
-        || $b =~ /^service-account.*\.json$/i) { $d++; next }
-    print "$_\0";
+    if (-d $_ && !-l $_) {
+      find({ no_chdir => 1, wanted => sub {
+        my $n = $File::Find::name;
+        if (-d $n && !-l $n) {
+          my ($b) = $n =~ m{([^/]+)$};
+          $File::Find::prune = 1 if $ex{$b};
+          return;
+        }
+        emit($n);
+      } }, $_);
+      next;
+    }
+    emit($_);
     END { open(my $f, ">", $ENV{DNRB_DROPFILE}) or die; print $f "$d\n"; close $f }
   ')
 }
@@ -210,7 +235,7 @@ expected_count() {
   local dir="$1" listfile="$2" n g
   n="$(perl -0 -ne 'chomp; $c++ unless $_ eq ".git"; END { print $c + 0 }' "$listfile")"
   if perl -0 -ne 'chomp; $f = 1 if $_ eq ".git"; END { exit($f ? 0 : 1) }' "$listfile"; then
-    g="$(find "$dir/.git" ! -type d 2>/dev/null | wc -l | tr -d ' ')"
+    g="$(find "$dir/.git" ! -type d ! -type s ! -type p 2>/dev/null | wc -l | tr -d ' ')"
     n=$((n + g))
   fi
   echo "$n"
