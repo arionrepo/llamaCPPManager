@@ -138,6 +138,14 @@ No supported command-line or settings-file method was found. The backup roots li
 
 The copies already uploaded stay under **Other computers** at drive.google.com until they are deleted there.
 
+## 9a. Independent review results and known limits (2026-11-30)
+
+Two fresh-context reviews were run. Every finding from the first was fixed with a regression test, in 2026.11.30.1. The second confirmed those fixes and its small findings were fixed in 2026.11.30.2. 38 tests pass. Known limits, accepted:
+- **(B) Needs an operator decision.** A broken nested `.git`, for example a stub with only `hooks/` and `info/`, fails the **whole** entry that contains it, every night. Its last good archive is kept. The run reports `partial-failure` and the stale-backup warning keeps firing until the `.git` is repaired or the folder is excluded. Known case: `iot-hub-c`.
+- **(C)** A virtualenv that the repo doesn't git-ignore is still archived. It's bulk, not a secret, and the behaviour isn't new.
+- **(E)** An unreadable subdirectory inside a plain folder is skipped without an error. The behaviour isn't new.
+- **(F)** The stale-lock replacement has a check-then-act race. It's unlikely with a single launch agent at 02:30, and the behaviour isn't new.
+
 ## 10. Decisions (controller, 2026-11-28 22:32Z)
 
 1. **Git-ignored files, including `.env`, are not backed up.** Accepted under SEC-2026-09-08 and the standard rule that secret-looking files are never copied.

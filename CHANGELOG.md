@@ -6,6 +6,14 @@ is in the repo's `VERSION` file. Use `/version-bump` or
 
 ## [Unreleased]
 
+## [2026.11.30.2] - 2026-11-30
+
+### Fixed (from the second independent review)
+
+- **A nested repo's `.git` history is archived whole, with no secret-name filter.** Before, a ref such as `refs/tags/deploy.key` was silently dropped from the nested history while the file counts still matched.
+- **A failed git listing no longer leaves a temporary `.dropped.err` file in staging.**
+- **Tests:** 2 regression tests added (38 total). Both fail on 2026.11.30.1.
+
 ## [2026.11.30.1] - 2026-11-30
 
 ### Fixed (from the independent pre-merge review)

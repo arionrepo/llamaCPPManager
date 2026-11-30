@@ -246,7 +246,9 @@ filter_paths() {
         if (-d "$p/.git" && !-l "$p/.git") {
           my @g;
           find({ no_chdir => 1, wanted => sub { push @g, $File::Find::name unless -d $File::Find::name && !-l $File::Find::name } }, "$p/.git");
-          emit($_) for @g;
+          # A nested .git is history, archived whole like the top-level .git: no secret-name filter, or
+          # a ref such as refs/tags/deploy.key would silently vanish while counts still matched.
+          for my $g (@g) { (my $q = $g) =~ s{^\./}{}; print "$q\0" unless -S $q || -p $q }
         }
         return;
       }
@@ -300,7 +302,7 @@ list_entry() {
   if [ -e "$dir/.git" ]; then
     if ! git -C "$dir" ls-files -co --exclude-standard -z >"$gl" 2>"$gl.err"; then
       LIST_ERR="git ls-files failed: $(head -c 200 "$gl.err" 2>/dev/null | tr '\n' ' ')"
-      rm -f "$gl" "$gl.err"
+      rm -f "$gl" "$gl.err" "$dropfile.err"
       return 1
     fi
   fi

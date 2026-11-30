@@ -187,6 +187,22 @@ def test_untracked_nested_repo_is_expanded_with_its_own_ignore_rules(e):
     assert f"{nested.name}/secrets.yaml" not in m
 
 
+def test_nested_repo_git_history_kept_whole_even_with_secret_like_ref_names(e):
+    repo = e.make_repo()
+    nested = e.make_repo(parent=repo, name="test-repo-drive-backup-nestedref")
+    git(nested, "tag", "deploy.key")
+    r = e.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"{nested.name}/.git/refs/tags/deploy.key" in e.members("repos", repo.name)
+
+
+def test_git_failure_leaves_no_staging_leftovers(e):
+    repo = e.make_repo()
+    (repo / ".git" / "index").write_bytes(b"corrupt index")
+    assert e.run().returncode == 2
+    assert list(e.staging.glob("*")) == []
+
+
 def test_empty_submodule_gitlink_does_not_break_count(e):
     repo = e.make_repo()
     sha = git(repo, "rev-parse", "HEAD").strip()
