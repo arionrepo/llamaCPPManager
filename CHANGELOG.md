@@ -6,6 +6,22 @@ is in the repo's `VERSION` file. Use `/version-bump` or
 
 ## [Unreleased]
 
+## [2026.11.30.1] - 2026-11-30
+
+### Fixed (from the independent pre-merge review)
+
+- **Data-loss path closed: a git failure no longer replaces a good archive with one holding only `.git`.**
+  - Before, if `git ls-files` failed (a corrupt or locked index, a `safe.directory` refusal, a broken developer-tools shim), the script archived `.git` alone, logged success and overwrote the good copy.
+  - Now the entry fails with `ERROR list-failed`, the existing archive is left untouched, and the run reports `partial-failure`.
+  - Found on first real use: `iot-hub-c` has a broken `.git` stub with only `hooks/` and `info/`, so it now fails every night until that is fixed.
+- **Nested repos and submodules now follow their own ignore rules.** They're listed with their own `git ls-files`, not a plain directory walk. Before, files ignored inside a nested repo (for example `secrets.yaml`) were archived.
+- **Edits made while an archive was being built are no longer lost.** The fingerprint taken before the build is the one stored.
+- **The lock is honoured only when the backup script itself holds it.** A reused process ID no longer stops backups silently, and a held lock still raises the stale-backup warning.
+- **Secret filenames are matched case-insensitively, and the list is wider:** `.envrc`, `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.git-credentials`, `*.p8`, `*.jks` and `.aws/credentials`.
+- **Notifications pass the message as an argument,** so a folder name can't inject AppleScript.
+- **Hidden folders' archives are now orphan-checked and prunable.** Virtualenvs (any folder containing `pyvenv.cfg`) are skipped.
+- **Tests:** 8 regression tests added (36 total). All 8 fail on the previous version.
+
 ## [2026.11.29.2] - 2026-11-29
 
 ### Security

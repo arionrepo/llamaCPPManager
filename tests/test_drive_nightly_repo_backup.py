@@ -171,17 +171,20 @@ def test_worktree_archive_has_no_git_dir(e):
     assert not any(x == ".git" or x.startswith(".git/") for x in m)
 
 
-def test_untracked_nested_repo_is_expanded_into_files(e):
+def test_untracked_nested_repo_is_expanded_with_its_own_ignore_rules(e):
     repo = e.make_repo()
     nested = e.make_repo(parent=repo, name="test-repo-drive-backup-nested")
+    (nested / ".gitignore").write_text("node_modules/\nsecrets.yaml\n")
     (nested / "node_modules").mkdir()
     (nested / "node_modules" / "x.js").write_text("x")
+    (nested / "secrets.yaml").write_text("token: x\n")
+    (nested / "notes.md").write_text("n\n")
     r = e.run()
     assert r.returncode == 0, r.stdout + r.stderr
     m = e.members("repos", repo.name)
-    assert f"{nested.name}/a.txt" in m
-    assert f"{nested.name}/.git/HEAD" in m
+    assert {f"{nested.name}/a.txt", f"{nested.name}/notes.md", f"{nested.name}/.git/HEAD"} <= m
     assert f"{nested.name}/node_modules/x.js" not in m
+    assert f"{nested.name}/secrets.yaml" not in m
 
 
 def test_empty_submodule_gitlink_does_not_break_count(e):
@@ -233,8 +236,9 @@ def test_destination_outside_cloudstorage_refused_when_required(e):
 def test_live_lock_skips(e):
     e.make_repo()
     (e.state / "lock").mkdir(parents=True)
-    holder = subprocess.Popen(["sleep", "30"])
+    holder = subprocess.Popen(["/bin/bash", "-c", "exec -a drive-nightly-repo-backup.sh sleep 30"])
     try:
+        time.sleep(0.3)
         (e.state / "lock" / "pid").write_text(f"{holder.pid}\n")
         r = e.run()
     finally:
@@ -242,6 +246,94 @@ def test_live_lock_skips(e):
     assert r.returncode == 0
     assert "SKIP lock-held" in r.stdout
     assert not any(e.dest.rglob("*.tar.zst")) if e.dest.exists() else True
+
+
+def test_lock_held_by_unrelated_reused_pid_is_treated_as_stale(e):
+    repo = e.make_repo()
+    (e.state / "lock").mkdir(parents=True)
+    holder = subprocess.Popen(["sleep", "30"])
+    try:
+        (e.state / "lock" / "pid").write_text(f"{holder.pid}\n")
+        r = e.run()
+    finally:
+        holder.kill()
+    assert r.returncode == 0
+    assert "WARN stale-lock" in r.stdout
+    assert e.archive("repos", repo.name).exists()
+
+
+def test_held_lock_still_warns_when_backup_is_stale(e):
+    e.make_repo()
+    (e.state / "lock").mkdir(parents=True)
+    holder = subprocess.Popen(["/bin/bash", "-c", "exec -a drive-nightly-repo-backup.sh sleep 30"])
+    try:
+        time.sleep(0.3)
+        (e.state / "lock" / "pid").write_text(f"{holder.pid}\n")
+        r = e.run()
+    finally:
+        holder.kill()
+    assert "SKIP lock-held" in r.stdout
+    assert "WARN stale-backup" in r.stdout
+
+
+def test_git_failure_fails_entry_and_keeps_good_archive(e):
+    repo = e.make_repo()
+    (repo / "wip.txt").write_text("uncommitted work\n")
+    assert e.run().returncode == 0
+    good = e.archive("repos", repo.name).read_bytes()
+    (repo / ".git" / "index").write_bytes(b"corrupt index")
+    (repo / "wip.txt").write_text("changed so the fingerprint differs\n")
+    r = e.run()
+    assert r.returncode == 2, r.stdout
+    assert "ERROR list-failed" in r.stdout
+    assert e.archive("repos", repo.name).read_bytes() == good
+    assert json.loads((e.logs / "last-run.json").read_text())["status"] == "partial-failure"
+
+
+def test_edit_during_archive_is_picked_up_next_run(e, tmp_path):
+    repo = e.make_repo()
+    fake = tmp_path / "mutating-tar"
+    fake.write_text(
+        "#!/bin/bash\n"
+        f'{REAL_TAR} "$@"; rc=$?\n'
+        'case " $* " in *" -cf "*) echo "edited during archive" >> "$DNRB_TEST_MUTATE" ;; esac\n'
+        "exit $rc\n")
+    fake.chmod(0o755)
+    assert e.run(DNRB_TAR=fake, DNRB_TEST_MUTATE=repo / "a.txt").returncode == 0
+    r = e.run()
+    assert "INFO archived" in r.stdout, r.stdout
+
+
+def test_secret_names_matched_case_insensitively_and_common_dotfiles(e):
+    repo = e.make_repo()
+    for n in (".ENV", "ID_RSA", ".netrc", ".envrc", ".npmrc", ".pgpass", "AuthKey.P8"):
+        (repo / n).write_text("s\n")
+    r = e.run()
+    assert r.returncode == 0, r.stdout
+    m = e.members("repos", repo.name)
+    assert not {".ENV", "ID_RSA", ".netrc", ".envrc", ".npmrc", ".pgpass", "AuthKey.P8"} & m
+
+
+def test_virtualenv_in_plain_folder_is_pruned(e):
+    plain = e.root / "plainwithvenv"
+    (plain / "helper-mcp-venv" / "lib").mkdir(parents=True)
+    (plain / "helper-mcp-venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (plain / "helper-mcp-venv" / "lib" / "x.py").write_text("x")
+    (plain / "keep.md").write_text("k")
+    assert e.run().returncode == 0
+    assert e.members("repos", "plainwithvenv") == {"keep.md"}
+
+
+def test_hidden_folder_archive_reported_as_orphan(e):
+    import shutil
+    hidden = e.root / ".hiddenfolder"
+    hidden.mkdir()
+    (hidden / "note.md").write_text("n")
+    assert e.run().returncode == 0
+    assert e.archive("repos", hidden.name).exists()
+    shutil.rmtree(hidden)
+    r = e.run()
+    assert "WARN orphan-archive" in r.stdout
 
 
 def test_stale_lock_is_replaced(e):

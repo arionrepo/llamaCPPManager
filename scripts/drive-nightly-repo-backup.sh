@@ -75,7 +75,9 @@ LOG_FILE="$DNRB_LOG_DIR/$(date -u +%Y-%m).log"
 
 notify() {
   [ "$DNRB_NOTIFY" = "1" ] || return 0
-  /usr/bin/osascript -e "display notification \"$1\" with title \"Nightly repo backup\"" >/dev/null 2>&1 || true
+  # The message travels as an argument, never inside AppleScript source, so folder names cannot inject code.
+  /usr/bin/osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "Nightly repo backup"' \
+    -e 'end run' "$1" >/dev/null 2>&1 || true
 }
 
 log() {
@@ -98,15 +100,32 @@ release_lock() {
 trap release_lock EXIT
 trap 'log ERROR interrupted run "signal received"; exit 3' INT TERM HUP
 
+# A held lock must not hide a backup that has stopped happening.
+warn_if_stale() {
+  local last=0
+  [ -f "$DNRB_STATE_DIR/last_success_epoch" ] && last="$(cat "$DNRB_STATE_DIR/last_success_epoch" 2>/dev/null || echo 0)"
+  if [ $((DNRB_NOW_EPOCH - last)) -gt $((DNRB_STALE_HOURS * 3600)) ]; then
+    log WARN stale-backup run "last success epoch=$last older than ${DNRB_STALE_HOURS}h while the lock is held"
+    notify "Repo backup is more than ${DNRB_STALE_HOURS}h old and another run holds the lock"
+  fi
+}
+
 acquire_lock() {
   if mkdir "$LOCK_DIR" 2>/dev/null; then
     echo $$ >"$LOCK_DIR/pid"; LOCK_HELD=1; return 0
   fi
-  local holder
+  local holder age
   holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-  if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+  if [ -z "$holder" ]; then
+    age=$(( $(date +%s) - $(stat -f %m "$LOCK_DIR" 2>/dev/null || echo 0) ))
+    if [ "$age" -lt 120 ]; then
+      log SKIP lock-held run "lock created ${age}s ago, pid not yet written"
+      warn_if_stale; return 1
+    fi
+  elif kill -0 "$holder" 2>/dev/null &&
+       /bin/ps -p "$holder" -o command= 2>/dev/null | grep -q 'drive-nightly-repo-backup'; then
     log SKIP lock-held run "pid=$holder"
-    return 1
+    warn_if_stale; return 1
   fi
   log WARN stale-lock run "pid=${holder:-none}; replacing"
   rm -f "$LOCK_DIR/pid"
@@ -174,46 +193,86 @@ in_window_or_stale() {
 }
 
 # Reads NUL-separated relative paths on stdin and writes only regular files and symlinks, NUL-separated.
-# Git lists nested repos and submodules as directory paths; those are expanded into their files
-# (heavy dirs pruned), so tar never recurses on its own and the archive count stays exact.
-# Missing paths, sockets, fifos and secret-looking basenames are dropped; the dropped-secret count
-# goes to the file named in $2.
+# Directories are expanded so tar never recurses on its own and the archive count stays exact:
+#  - a directory holding .git (nested repo or submodule) is listed with its own `git ls-files`, so its
+#    own ignore rules apply, plus its .git directory when that is a real directory;
+#  - any other directory is walked with heavy dirs and virtualenvs (pyvenv.cfg) pruned.
+# Missing paths, sockets, fifos and secret-looking basenames (case-insensitive) are dropped. The
+# dropped-secret count goes to $2; the number of nested git listings that failed goes to $2.err.
 filter_paths() {
   local dir="$1" dropfile="$2"
   (cd "$dir" && DNRB_DROPFILE="$dropfile" DNRB_EXCLUDE_DIRS="$EXCLUDE_DIRS" perl -MFile::Find -0 -ne '
-    BEGIN { $d = 0; %ex = map { $_ => 1 } split " ", $ENV{DNRB_EXCLUDE_DIRS} }
+    BEGIN { $d = 0; $err = 0; %ex = map { $_ => 1 } split " ", $ENV{DNRB_EXCLUDE_DIRS} }
     sub secretish {
-      my ($b) = $_[0] =~ m{([^/]+)$};
-      return ($b =~ /^\.env(\..+)?$/ && $b !~ /\.(example|sample|template)$/)
-          || $b =~ /\.(pem|key|p12|pfx|keystore)$/i
-          || $b =~ /^id_(rsa|ed25519|ecdsa|dsa)/
-          || $b =~ /^credentials.*\.json$/i
-          || $b =~ /^service-account.*\.json$/i;
+      my $path = shift;
+      my ($b) = $path =~ m{([^/]+)$};
+      $b = lc $b;
+      return 1 if $b =~ /^\.env(\..+)?$/ && $b !~ /\.(example|sample|template)$/;
+      return 1 if $b =~ /\.(pem|key|p8|p12|pfx|keystore|jks)$/;
+      return 1 if $b =~ /^id_(rsa|ed25519|ecdsa|dsa)/;
+      return 1 if $b =~ /^(credentials|service-account).*\.json$/;
+      return 1 if $b =~ /^\.(envrc|netrc|npmrc|pypirc|pgpass|git-credentials)$/;
+      return 1 if lc($path) =~ m{(^|/)\.aws/credentials$};
+      return 0;
     }
     sub emit {
       my $p = shift;
+      $p =~ s{^\./}{};
       return if -S $p || -p $p;
       return unless -l $p || -f $p;
       if (secretish($p)) { $d++; return }
       print "$p\0";
     }
-    chomp;
-    s{/+$}{};
-    next unless -e $_ || -l $_;
-    if (-d $_ && !-l $_) {
+    sub skip_dir {
+      my $n = shift;
+      my ($b) = $n =~ m{([^/]+)$};
+      return $ex{$b} || -f "$n/pyvenv.cfg";
+    }
+    sub expand {
+      my $p = shift;
+      if (-e "$p/.git") {
+        my @l;
+        if (open(my $fh, "-|", "git", "-C", $p, "ls-files", "-co", "--exclude-standard", "-z")) {
+          local $/ = "\0";
+          while (my $f = <$fh>) { chomp $f; push @l, $f }
+          close($fh) or $err++;
+        } else { $err++ }
+        for my $f (@l) {
+          my $q = "$p/$f";
+          $q =~ s{/+$}{};
+          next unless -e $q || -l $q;
+          if (-d $q && !-l $q) { expand($q) unless skip_dir($q) } else { emit($q) }
+        }
+        if (-d "$p/.git" && !-l "$p/.git") {
+          my @g;
+          find({ no_chdir => 1, wanted => sub { push @g, $File::Find::name unless -d $File::Find::name && !-l $File::Find::name } }, "$p/.git");
+          emit($_) for @g;
+        }
+        return;
+      }
+      my (@files, @nested);
       find({ no_chdir => 1, wanted => sub {
         my $n = $File::Find::name;
         if (-d $n && !-l $n) {
-          my ($b) = $n =~ m{([^/]+)$};
-          $File::Find::prune = 1 if $ex{$b};
+          return if $n eq $p;
+          if (skip_dir($n)) { $File::Find::prune = 1; return }
+          if (-e "$n/.git") { $File::Find::prune = 1; push @nested, $n; return }
           return;
         }
-        emit($n);
-      } }, $_);
-      next;
+        push @files, $n;
+      } }, $p);
+      emit($_) for @files;
+      expand($_) for @nested;
     }
+    chomp;
+    s{/+$}{};
+    next unless -e $_ || -l $_;
+    if (-d $_ && !-l $_) { expand($_) unless skip_dir($_); next }
     emit($_);
-    END { open(my $f, ">", $ENV{DNRB_DROPFILE}) or die; print $f "$d\n"; close $f }
+    END {
+      open(my $f, ">", $ENV{DNRB_DROPFILE}) or die; print $f "$d\n"; close $f;
+      open(my $e, ">", "$ENV{DNRB_DROPFILE}.err") or die; print $e "$err\n"; close $e;
+    }
   ')
 }
 
@@ -231,15 +290,24 @@ dotfiles_filter() {
 }
 
 # Writes the entry's NUL-separated relative path list to stdout and sets ENTRY_KIND.
-# $2 = extra git-ignored subdirectories to include (space separated), only for self roots.
+# $2 = extra git-ignored subdirectories to include (space separated), only for the dotfiles entry.
+# Returns non-zero, with the reason in LIST_ERR, if git cannot list the entry or a nested repo: a
+# partial list must never replace a good archive.
 list_entry() {
-  local dir="$1" extra="${2:-}" dropfile="$3" d sub prune_expr=""
-  for d in $EXCLUDE_DIRS; do prune_expr="$prune_expr -name $d -o"; done
-  prune_expr="${prune_expr% -o}"
+  local dir="$1" extra="${2:-}" dropfile="$3" sub gl="$dropfile.git" nerr
+  LIST_ERR=""
+  echo 1 >"$dropfile.err"
+  if [ -e "$dir/.git" ]; then
+    if ! git -C "$dir" ls-files -co --exclude-standard -z >"$gl" 2>"$gl.err"; then
+      LIST_ERR="git ls-files failed: $(head -c 200 "$gl.err" 2>/dev/null | tr '\n' ' ')"
+      rm -f "$gl" "$gl.err"
+      return 1
+    fi
+  fi
   if [ -d "$dir/.git" ] && [ "$DOTFILES_ENTRY" = "1" ]; then
     ENTRY_KIND="dotfiles"
     {
-      git -C "$dir" ls-files -co --exclude-standard -z 2>/dev/null
+      cat "$gl"
       for sub in $extra; do
         [ -e "$dir/$sub" ] && printf '%s\0' "$sub"
       done
@@ -247,21 +315,23 @@ list_entry() {
     printf '.git\0'
   elif [ -d "$dir/.git" ]; then
     ENTRY_KIND="repo"
-    {
-      git -C "$dir" ls-files -co --exclude-standard -z 2>/dev/null
-      for sub in $extra; do
-        [ -d "$dir/$sub" ] && (cd "$dir" && find "$sub" \( $prune_expr \) -prune -o ! -type d -print0 2>/dev/null)
-      done
-    } | filter_paths "$dir" "$dropfile"
+    filter_paths "$dir" "$dropfile" <"$gl"
     printf '.git\0'
   elif [ -f "$dir/.git" ]; then
     ENTRY_KIND="worktree"
-    git -C "$dir" ls-files -co --exclude-standard -z 2>/dev/null | filter_paths "$dir" "$dropfile"
+    filter_paths "$dir" "$dropfile" <"$gl"
   else
     ENTRY_KIND="plain"
-    (cd "$dir" && find . \( $prune_expr \) -prune -o ! -type d -print0 2>/dev/null) |
-      perl -0 -ne 'chomp; s{^\./}{}; print "$_\0"' | filter_paths "$dir" "$dropfile"
+    printf '.\0' | filter_paths "$dir" "$dropfile"
   fi
+  rm -f "$gl" "$gl.err"
+  nerr="$(cat "$dropfile.err" 2>/dev/null || echo 1)"
+  rm -f "$dropfile.err"
+  if [ "$nerr" != "0" ]; then
+    LIST_ERR="git ls-files failed for $nerr nested repo(s) or submodule(s)"
+    return 1
+  fi
+  return 0
 }
 
 # Non-directory entries the archive must contain.
@@ -330,7 +400,10 @@ process_entry() {
   mkdir -p "$DNRB_STATE_DIR/$label"
   echo 0 >"$dropfile"
   echo 0 >"$dropfile.nl"
-  list_entry "$dir" "$extra" "$dropfile" >"$listfile"
+  if ! list_entry "$dir" "$extra" "$dropfile" >"$listfile"; then
+    log ERROR list-failed "$label/$name" "$LIST_ERR; existing archive left untouched"
+    FAILED=$((FAILED + 1)); rm -f "$listfile" "$dropfile" "$dropfile.nl"; return 1
+  fi
   dropped="$(cat "$dropfile" 2>/dev/null || echo 0)"
   dropped="$dropped never_leave_skipped=$(cat "$dropfile.nl" 2>/dev/null || echo 0)"
   rm -f "$dropfile.nl"
@@ -353,7 +426,10 @@ process_entry() {
     if build_and_verify "$dir" "$listfile" "$out"; then ok=0; break; fi
     if [ "$attempt" = "1" ]; then
       log WARN retry "$label/$name" "rebuilding once"
-      list_entry "$dir" "$extra" "$dropfile" >"$listfile"
+      if ! list_entry "$dir" "$extra" "$dropfile" >"$listfile"; then
+        log ERROR list-failed "$label/$name" "$LIST_ERR (on retry); existing archive left untouched"
+        break
+      fi
     fi
   done
   if [ "$ok" != "0" ]; then
@@ -365,7 +441,9 @@ process_entry() {
   fi
   size="$(stat -f %z "$out")"
   BYTES=$((BYTES + size)); ARCHIVED=$((ARCHIVED + 1))
-  fingerprint "$dir" "$listfile" >"$fpfile"
+  # Record the fingerprint taken BEFORE the build: an edit made while archiving then shows up as a
+  # change next run instead of being silently treated as already backed up.
+  echo "$fp" >"$fpfile"
   log INFO archived "$label/$name" "kind=$ENTRY_KIND entries=$count bytes=$size secret_like_skipped=$dropped"
   rm -f "$out" "$listfile" "$dropfile" "$dropfile.nl"
   return 0
@@ -428,7 +506,7 @@ backup_dotfiles() {
 orphan_report() {
   local label="$1" root="$2" archive
   [ -d "$DNRB_DEST/$label" ] || return 0
-  for archive in "$DNRB_DEST/$label"/*.tar.zst; do
+  for archive in "$DNRB_DEST/$label"/*.tar.zst "$DNRB_DEST/$label"/.*.tar.zst; do
     [ -f "$archive" ] || continue
     [ -d "$root/$(basename "$archive" .tar.zst)" ] || log WARN orphan-archive "$label/$(basename "$archive" .tar.zst)" "kept; review with prune"
   done
@@ -437,7 +515,7 @@ orphan_report() {
 prune_root() {
   local label="$1" root="$2" archive name
   [ -d "$DNRB_DEST/$label" ] || return 0
-  for archive in "$DNRB_DEST/$label"/*.tar.zst; do
+  for archive in "$DNRB_DEST/$label"/*.tar.zst "$DNRB_DEST/$label"/.*.tar.zst; do
     [ -f "$archive" ] || continue
     name="$(basename "$archive" .tar.zst)"
     [ -d "$root/$name" ] && continue
